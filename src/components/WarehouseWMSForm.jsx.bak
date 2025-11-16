@@ -1,0 +1,978 @@
+/* ---------------------------------------------------------------
+   WarehouseWMSForm.jsx
+   FINAL VERSION — Multi-Product Lines + Per-Line Stock Category
+   productCode only (lowercase) everywhere
+   --------------------------------------------------------------- */
+
+import React, { useEffect, useMemo, useState } from "react";
+import { useParams } from "react-router-dom";
+
+import {
+  Box,
+  Button,
+  TextField,
+  Paper,
+  Typography,
+  MenuItem,
+  Select,
+  InputLabel,
+  FormControl,
+  Dialog,
+  DialogTitle,
+  DialogContent,
+  DialogActions,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableRow,
+  IconButton,
+} from "@mui/material";
+
+import AddCircleOutlineIcon from "@mui/icons-material/AddCircleOutline";
+import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
+import UploadFileIcon from "@mui/icons-material/UploadFile";
+
+// Embedded product master
+import productData from "./Relay_stock_data_embedded.json";
+
+const LOCAL_STORAGE_KEY = "relay_wms_entries_v1";
+
+// Backend URL
+const API_BASE =
+  window.location.hostname === "localhost"
+    ? "http://localhost:10000"
+    : "https://relay-wms-backend-fixed-final.onrender.com";
+
+// CSV Utility
+function downloadCSV(filename, rows) {
+  if (!rows || rows.length === 0) {
+    alert("No data available for CSV export.");
+    return;
+  }
+
+  const headers = Object.keys(rows[0]);
+  const BOM = "\uFEFF";
+
+  const csvRows = [
+    headers.join(","),
+    ...rows.map((r) =>
+      headers
+        .map((h) => {
+          let v = r[h] ?? "";
+          if (typeof v === "string") {
+            v = v.replace(/"/g, '""');
+            if (v.includes(",") || v.includes("\n") || v.includes('"')) {
+              return `"${v}"`;
+            }
+            return v;
+          }
+          return v;
+        })
+        .join(",")
+    ),
+  ];
+
+  const csvString = csvRows.join("\r\n");
+  const blob = new Blob([BOM + csvString], {
+    type: "text/csv;charset=utf-8;",
+  });
+
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+// Read POD file into Base64
+function readFileAsDataURL(file) {
+  return new Promise((resolve, reject) => {
+    if (!file) return resolve("");
+    const reader = new FileReader();
+    reader.onload = (e) => resolve(e.target.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+// View POD from Base64
+function openDataUrlAsBlob(dataUrl) {
+  try {
+    const arr = dataUrl.split(",");
+    const mimeMatch = arr[0].match(/:(.*?);/);
+    const mime = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+    const bstr = atob(arr[1]);
+    let n = bstr.length;
+    const u8arr = new Uint8Array(n);
+    while (n--) u8arr[n] = bstr.charCodeAt(n);
+    const blob = new Blob([u8arr], { type: mime });
+    const blobUrl = URL.createObjectURL(blob);
+    window.open(blobUrl, "_blank");
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+  } catch (err) {
+    alert("Unable to preview POD");
+  }
+}
+
+export default function WarehouseWMSForm() {
+  const { id } = useParams();
+  const warehouseName =
+    id || localStorage.getItem("warehouseId") || "Unknown";
+
+  /* -------------------------------------------------------------
+     Product Master Normalization
+     ------------------------------------------------------------- */
+  const products = useMemo(() => {
+    return (productData || []).map((p, idx) => ({
+      productCode:
+        p.productCode ||
+        p.ProductCode ||
+        p.code ||
+        `P${idx}`,
+      brand: p.brand || p.Brand || "",
+      category: p.category || p.Category || "",
+      barcode: p.barcode || p.Barcode || "",
+      productName:
+        p.productName ||
+        p.ProductName ||
+        p.description ||
+        p.productCode ||
+        "",
+      ...p,
+    }));
+  }, []);
+
+  /* -------------------------------------------------------------
+     Parent fields (PO, GRN, Invoice...)
+     ------------------------------------------------------------- */
+  const [poNumber, setPoNumber] = useState("");
+  const [grnNumber, setGrnNumber] = useState("");
+  const [receivedBy, setReceivedBy] = useState("");
+  const [invoiceNumber, setInvoiceNumber] = useState("");
+  const [invoiceDate, setInvoiceDate] = useState("");
+  const [stockSourceType, setStockSourceType] = useState("Brand");
+
+  /* -------------------------------------------------------------
+     POD File
+     ------------------------------------------------------------- */
+  const [podFile, setPodFile] = useState(null);
+  const [podDataUrl, setPodDataUrl] = useState("");
+  const [podServerUrl, setPodServerUrl] = useState("");
+  const [uploadingPod, setUploadingPod] = useState(false);
+
+  /* -------------------------------------------------------------
+     Product Lines (multiple)
+     ------------------------------------------------------------- */
+  const [productLines, setProductLines] = useState([]);
+  const [suggestions, setSuggestions] = useState([]);
+  const [suggestRow, setSuggestRow] = useState(-1);
+
+  /* -------------------------------------------------------------
+     Saved Entries (parents) & flattened rows
+     ------------------------------------------------------------- */
+  const [allEntries, setAllEntries] = useState([]);
+  const [flattenedRows, setFlattenedRows] = useState([]);
+
+  /* -------------------------------------------------------------
+     Barcode Quick Add
+     ------------------------------------------------------------- */
+  const [barcodeInput, setBarcodeInput] = useState("");
+
+  /* -------------------------------------------------------------
+     INIT: Add one empty line on load
+     ------------------------------------------------------------- */
+  useEffect(() => {
+    if (productLines.length === 0) {
+      addProductLine();
+    }
+  }, []);
+
+  /* -------------------------------------------------------------
+     Load saved entries from localStorage
+     ------------------------------------------------------------- */
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          setAllEntries(parsed);
+        }
+      }
+    } catch (_) {}
+  }, []);
+
+  /* -------------------------------------------------------------
+     Convert saved entries → flattened rows (warehouse scoped)
+     ------------------------------------------------------------- */
+  useEffect(() => {
+    const rows = [];
+
+    (allEntries || [])
+      .filter((p) => p.Warehouse === warehouseName)
+      .forEach((parent) => {
+        const parentMeta = {
+          ParentSavedAtISO: parent.SavedAtISO,
+          Timestamp:
+            parent.Timestamp ||
+            parent.SavedAtISO ||
+            new Date().toLocaleString(),
+          Warehouse: parent.Warehouse,
+          PO_Number: parent.PO_Number || "",
+          GRN_Number: parent.GRN_Number || "",
+          ReceivedBy: parent.ReceivedBy || "",
+          InvoiceNumber: parent.InvoiceNumber || "",
+          InvoiceDate: parent.InvoiceDate || "",
+          StockSourceType: parent.StockSourceType || "",
+          POD_FileName: parent.POD_FileName || "",
+          POD_ServerURL: parent.POD_ServerURL || "",
+          POD_DataURL: parent.POD_DataURL || "",
+        };
+
+        const lines = parent.ProductLines || [];
+
+        if (lines.length === 0) {
+          rows.push({
+            ...parentMeta,
+            productCode: parent.productCode || "",
+            brand: parent.brand || "",
+            category: parent.category || "",
+            StockCategory: parent.StockCategory || "",
+            Quantity: parent.Quantity || 0,
+            StockType: parent.StockType || "IN",
+          });
+        } else {
+          lines.forEach((ln) =>
+            rows.push({
+              ...parentMeta,
+              productCode: ln.productCode || "",
+              brand: ln.brand || "",
+              category: ln.category || "",
+              StockCategory: ln.StockCategory || "",
+              Quantity: ln.Quantity || 0,
+              StockType: ln.StockType || "IN",
+            })
+          );
+        }
+      });
+
+    setFlattenedRows(rows);
+  }, [allEntries, warehouseName]);
+
+  /* -------------------------------------------------------------
+     POD file reader
+     ------------------------------------------------------------- */
+  useEffect(() => {
+    let mounted = true;
+    if (podFile) {
+      readFileAsDataURL(podFile).then((d) => {
+        if (mounted) setPodDataUrl(d);
+      });
+    } else {
+      setPodDataUrl("");
+    }
+    return () => (mounted = false);
+  }, [podFile]);
+
+  /* -------------------------------------------------------------
+     Add new product line
+     ------------------------------------------------------------- */
+  const addProductLine = () => {
+    setProductLines((prev) => [
+      ...prev,
+      {
+        productCode: "",
+        brand: "",
+        category: "",
+        StockCategory: "A",
+        Quantity: "",
+        StockType: "IN",
+        __id: Date.now() + Math.random(),
+      },
+    ]);
+    setSuggestions([]);
+    setSuggestRow(-1);
+  };
+  /* -------------------------------------------------------------
+     Remove product line
+     ------------------------------------------------------------- */
+  const removeProductLine = (idx) => {
+    setProductLines((prev) => prev.filter((_, i) => i !== idx));
+    setSuggestions([]);
+    setSuggestRow(-1);
+  };
+
+  /* -------------------------------------------------------------
+     Update product line (patch)
+     ------------------------------------------------------------- */
+  const updateProductLine = (idx, patch) => {
+    setProductLines((prev) => {
+      const copy = [...prev];
+      copy[idx] = { ...copy[idx], ...patch };
+      return copy;
+    });
+  };
+
+  /* -------------------------------------------------------------
+     Suggestion handling for product code typing
+     ------------------------------------------------------------- */
+  const handleProductRowInput = (idx, text) => {
+    updateProductLine(idx, { productCode: text });
+    setSuggestRow(idx);
+
+    if (text && text.length >= 2) {
+      const q = text.toLowerCase();
+      const found = products
+        .filter(
+          (p) =>
+            (p.productCode &&
+              p.productCode.toLowerCase().includes(q)) ||
+            (p.productName &&
+              p.productName.toLowerCase().includes(q))
+        )
+        .slice(0, 30);
+
+      setSuggestions(found);
+    } else {
+      setSuggestions([]);
+    }
+  };
+
+  const selectSuggestionForRow = (idx, p) => {
+    updateProductLine(idx, {
+      productCode: p.productCode,
+      brand: p.brand || "",
+      category: p.category || "",
+      StockType: "IN",
+    });
+    setSuggestions([]);
+    setSuggestRow(-1);
+  };
+
+  /* -------------------------------------------------------------
+     Upload POD to server
+     ------------------------------------------------------------- */
+  const uploadPodToServer = async (file) => {
+    if (!file) return { ok: false };
+    const form = new FormData();
+    form.append("pod", file);
+    try {
+      setUploadingPod(true);
+      const res = await fetch(`${API_BASE}/upload-pod`, {
+        method: "POST",
+        body: form,
+      });
+      setUploadingPod(false);
+
+      if (!res.ok) {
+        throw new Error("Upload failed");
+      }
+      const json = await res.json();
+      return json;
+    } catch (err) {
+      setUploadingPod(false);
+      alert("POD upload failed.");
+      return { ok: false };
+    }
+  };
+
+  /* -------------------------------------------------------------
+     VALIDATE & SAVE ENTRY
+     ------------------------------------------------------------- */
+  const validateAndSave = async () => {
+    if (productLines.length === 0) {
+      alert("Add at least one product line.");
+      return;
+    }
+
+    for (let i = 0; i < productLines.length; i++) {
+      const ln = productLines[i];
+      if (!ln.productCode) {
+        alert(`Missing productCode in line ${i + 1}`);
+        return;
+      }
+      if (!ln.Quantity || Number(ln.Quantity) <= 0) {
+        alert(`Invalid quantity in line ${i + 1}`);
+        return;
+      }
+    }
+
+    let serverPodUrl = podServerUrl;
+    let podFileName = podFile ? podFile.name : "";
+
+    if (podFile && !serverPodUrl) {
+      const uploadRes = await uploadPodToServer(podFile);
+      if (uploadRes.ok && uploadRes.url) {
+        serverPodUrl = uploadRes.url;
+        podFileName = uploadRes.fileName || podFile.name;
+        setPodServerUrl(serverPodUrl);
+      }
+    }
+
+    let dataUrl = podDataUrl || "";
+    if (podFile && !dataUrl) {
+      dataUrl = await readFileAsDataURL(podFile);
+    }
+
+    const timestampISO = new Date().toISOString();
+
+    const parent = {
+      Timestamp: new Date().toLocaleString(),
+      SavedAtISO: timestampISO,
+      Warehouse: warehouseName,
+      PO_Number: poNumber,
+      GRN_Number: grnNumber,
+      ReceivedBy: receivedBy,
+      InvoiceNumber: invoiceNumber,
+      InvoiceDate: invoiceDate,
+      StockSourceType: stockSourceType,
+
+      POD_FileName: podFileName,
+      POD_ServerURL: serverPodUrl || "",
+      POD_DataURL: dataUrl || "",
+
+      ProductLines: productLines.map((ln) => ({
+        productCode: ln.productCode,
+        brand: ln.brand,
+        category: ln.category,
+        StockCategory: ln.StockCategory,
+        Quantity: Number(ln.Quantity),
+        StockType: ln.StockType || "IN",
+      })),
+    };
+
+    const updatedAll = [parent, ...allEntries];
+    setAllEntries(updatedAll);
+    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(updatedAll));
+
+    clearParentForm();
+
+    try {
+      await fetch(`${API_BASE}/api/save-entry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(parent),
+      });
+    } catch (_) {}
+
+    alert("Entry saved!");
+  };
+
+  /* -------------------------------------------------------------
+     CLEAR PARENT FORM
+     ------------------------------------------------------------- */
+  const clearParentForm = () => {
+    setPoNumber("");
+    setGrnNumber("");
+    setReceivedBy("");
+    setInvoiceNumber("");
+    setInvoiceDate("");
+    setStockSourceType("Brand");
+    setPodFile(null);
+    setPodDataUrl("");
+    setPodServerUrl("");
+
+    setProductLines([]);
+    setSuggestions([]);
+    setSuggestRow(-1);
+
+    setTimeout(addProductLine, 10);
+  };
+
+  /* -------------------------------------------------------------
+     LOAD PARENT ENTRY BACK INTO FORM
+     ------------------------------------------------------------- */
+  const handleLoadParent = (parentSavedAtISO) => {
+    const parent = allEntries.find(
+      (p) => p.SavedAtISO === parentSavedAtISO
+    );
+    if (!parent) return;
+
+    setPoNumber(parent.PO_Number || "");
+    setGrnNumber(parent.GRN_Number || "");
+    setReceivedBy(parent.ReceivedBy || "");
+    setInvoiceNumber(parent.InvoiceNumber || "");
+    setInvoiceDate(parent.InvoiceDate || "");
+    setStockSourceType(parent.StockSourceType || "Brand");
+
+    setPodServerUrl(parent.POD_ServerURL || "");
+    setPodDataUrl(parent.POD_DataURL || "");
+    setPodFile(parent.POD_FileName ? { name: parent.POD_FileName } : null);
+
+    const lines = parent.ProductLines || [];
+    setProductLines(
+      lines.map((ln) => ({
+        productCode: ln.productCode,
+        brand: ln.brand,
+        category: ln.category,
+        StockCategory: ln.StockCategory,
+        Quantity: ln.Quantity,
+        StockType: ln.StockType || "IN",
+        __id: Date.now() + Math.random(),
+      }))
+    );
+
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  /* -------------------------------------------------------------
+     DELETE PARENT ENTRY
+     ------------------------------------------------------------- */
+  const handleDeleteParent = (parentSavedAtISO) => {
+    if (!window.confirm("Delete this entire entry?")) return;
+
+    const filtered = allEntries.filter(
+      (e) => e.SavedAtISO !== parentSavedAtISO
+    );
+    setAllEntries(filtered);
+    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(filtered));
+  };
+
+  /* -------------------------------------------------------------
+     DOWNLOAD CSV (flattened)
+     ------------------------------------------------------------- */
+  const handleDownloadCSV = () => {
+    if (flattenedRows.length === 0) {
+      alert("No entries to export.");
+      return;
+    }
+
+    const keys = [
+      "Warehouse",
+      "Timestamp",
+      "PO_Number",
+      "GRN_Number",
+      "ReceivedBy",
+      "InvoiceNumber",
+      "InvoiceDate",
+      "StockSourceType",
+      "productCode",
+      "brand",
+      "category",
+      "StockCategory",
+      "Quantity",
+      "StockType",
+      "POD_FileName",
+      "POD_ServerURL",
+      "POD_DataURL",
+      "ParentSavedAtISO",
+    ];
+
+    const rows = flattenedRows.map((r) => {
+      const obj = {};
+      keys.forEach((k) => (obj[k] = r[k] ?? ""));
+      return obj;
+    });
+
+    const filename = `relay_wms_${warehouseName}_${new Date()
+      .toISOString()
+      .slice(0, 10)}.csv`;
+
+    downloadCSV(filename, rows);
+  };
+
+  /* -------------------------------------------------------------
+     QUICK BARCODE ENTRY
+     ------------------------------------------------------------- */
+  const handleBarcodeEnter = (value) => {
+    if (!value) return;
+
+    const found = products.find(
+      (p) => (p.barcode || "").toString() === value.toString()
+    );
+
+    if (found) {
+      addProductLine();
+      setTimeout(() => {
+        setProductLines((prev) => {
+          const copy = [...prev];
+          const lastIdx = copy.length - 1;
+          copy[lastIdx] = {
+            ...copy[lastIdx],
+            productCode: found.productCode,
+            brand: found.brand,
+            category: found.category,
+            StockType: "IN",
+          };
+          return copy;
+        });
+      }, 80);
+      setBarcodeInput("");
+    } else {
+      alert("Barcode not mapped.");
+    }
+  };
+  /* =============================================================
+     RENDER UI
+     ============================================================= */
+  return (
+    <Box sx={{ p: { xs: 2, md: 6 }, fontFamily: "'Segoe UI', sans-serif" }}>
+      <Typography variant="h4" sx={{ mb: 2, fontWeight: 600 }}>
+        📦 Stock IN/OUT Entry — {warehouseName}
+      </Typography>
+
+      <Paper sx={{ p: 3, maxWidth: 1100, mx: "auto" }}>
+        {/* BARCODE SCAN */}
+        <Typography sx={{ fontSize: 12, mb: 1 }}>Scan Barcode</Typography>
+        <TextField
+          fullWidth
+          placeholder="Scan barcode here..."
+          value={barcodeInput}
+          onChange={(e) => setBarcodeInput(e.target.value)}
+          onKeyDown={(e) =>
+            e.key === "Enter" && handleBarcodeEnter(barcodeInput)
+          }
+          size="small"
+        />
+
+        {/* Add product line button */}
+        <Box sx={{ display: "flex", justifyContent: "flex-end", mt: 2 }}>
+          <Button
+            startIcon={<AddCircleOutlineIcon />}
+            size="small"
+            variant="contained"
+            onClick={addProductLine}
+          >
+            Add Product Line
+          </Button>
+        </Box>
+
+        {/* Parent header fields */}
+        <Typography sx={{ fontSize: 12, mt: 3, mb: 1 }}>
+          PO / Invoice / Header
+        </Typography>
+
+        <Box
+          sx={{
+            display: "grid",
+            gridTemplateColumns: "1fr 1fr",
+            gap: 2,
+          }}
+        >
+          <TextField
+            size="small"
+            placeholder="PO Number"
+            value={poNumber}
+            onChange={(e) => setPoNumber(e.target.value)}
+          />
+          <TextField
+            size="small"
+            placeholder="GRN Number"
+            value={grnNumber}
+            onChange={(e) => setGrnNumber(e.target.value)}
+          />
+          <TextField
+            size="small"
+            placeholder="Received By"
+            value={receivedBy}
+            onChange={(e) => setReceivedBy(e.target.value)}
+          />
+          <TextField
+            size="small"
+            placeholder="Invoice Number"
+            value={invoiceNumber}
+            onChange={(e) => setInvoiceNumber(e.target.value)}
+          />
+
+          <TextField
+            type="date"
+            size="small"
+            value={invoiceDate}
+            onChange={(e) => setInvoiceDate(e.target.value)}
+          />
+
+          <FormControl size="small">
+            <InputLabel sx={{ fontSize: 12 }}>Stock Source Type</InputLabel>
+            <Select
+              size="small"
+              value={stockSourceType}
+              onChange={(e) => setStockSourceType(e.target.value)}
+            >
+              <MenuItem value="Brand">Fresh IN from Brand</MenuItem>
+              <MenuItem value="Return">Return from Customer</MenuItem>
+            </Select>
+          </FormControl>
+        </Box>
+
+        {/* POD UPLOAD */}
+        <Box sx={{ mt: 2 }}>
+          <Typography sx={{ fontSize: 12 }}>Upload POD File</Typography>
+          <Box sx={{ display: "flex", gap: 2, alignItems: "center", mt: 1 }}>
+            <Button
+              variant="outlined"
+              component="label"
+              startIcon={<UploadFileIcon />}
+              size="small"
+            >
+              Choose file
+              <input
+                type="file"
+                hidden
+                accept="image/*,application/pdf"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) {
+                    setPodFile(f);
+                    setPodServerUrl("");
+                  }
+                }}
+              />
+            </Button>
+
+            {podFile ? (
+              <Typography variant="body2">{podFile.name}</Typography>
+            ) : (
+              <Typography variant="body2">No file chosen</Typography>
+            )}
+
+            {uploadingPod && (
+              <Typography variant="caption">Uploading...</Typography>
+            )}
+
+            {podDataUrl && (
+              <Button
+                size="small"
+                variant="outlined"
+                onClick={() => {
+                  if (podServerUrl) {
+                    const url = podServerUrl.startsWith("http")
+                      ? podServerUrl
+                      : `${API_BASE}${podServerUrl}`;
+                    window.open(url, "_blank");
+                  } else openDataUrlAsBlob(podDataUrl);
+                }}
+              >
+                View POD
+              </Button>
+            )}
+          </Box>
+        </Box>
+
+        {/* PRODUCT LINES */}
+        <Box sx={{ mt: 3 }}>
+          <Typography sx={{ fontSize: 13, mb: 1 }}>
+            Product Lines
+          </Typography>
+
+          {productLines.length === 0 && (
+            <Typography variant="caption">
+              No product lines. Click “Add Product Line”.
+            </Typography>
+          )}
+
+          {productLines.map((ln, idx) => (
+            <Box
+              key={ln.__id || idx}
+              sx={{
+                display: "grid",
+                gridTemplateColumns: "2fr 1fr 1fr 1.2fr 40px",
+                gap: 1,
+                alignItems: "center",
+                mb: 1,
+              }}
+            >
+              {/* productCode */}
+              <TextField
+                size="small"
+                placeholder="productCode"
+                value={ln.productCode}
+                onChange={(e) =>
+                  handleProductRowInput(idx, e.target.value)
+                }
+              />
+
+              {/* Brand */}
+              <TextField
+                size="small"
+                placeholder="Brand"
+                value={ln.brand}
+                onChange={(e) =>
+                  updateProductLine(idx, { brand: e.target.value })
+                }
+              />
+
+              {/* Category */}
+              <TextField
+                size="small"
+                placeholder="Category"
+                value={ln.category}
+                onChange={(e) =>
+                  updateProductLine(idx, { category: e.target.value })
+                }
+              />
+
+              {/* StockCategory + Qty */}
+              <Box sx={{ display: "flex", gap: 1 }}>
+                <FormControl size="small" sx={{ minWidth: 120 }}>
+                  <InputLabel sx={{ fontSize: 12 }}>Stock Cat.</InputLabel>
+                  <Select
+                    size="small"
+                    value={ln.StockCategory}
+                    onChange={(e) =>
+                      updateProductLine(idx, {
+                        StockCategory: e.target.value,
+                      })
+                    }
+                  >
+                    <MenuItem value="A">A - Fresh</MenuItem>
+                    <MenuItem value="B">B - Box Damage</MenuItem>
+                    <MenuItem value="C">C - Material Damage</MenuItem>
+                    <MenuItem value="D">D - Wrong Product</MenuItem>
+                    <MenuItem value="E">E - Rejected</MenuItem>
+                  </Select>
+                </FormControl>
+
+                <TextField
+                  size="small"
+                  placeholder="Qty"
+                  value={ln.Quantity}
+                  onChange={(e) =>
+                    updateProductLine(idx, { Quantity: e.target.value })
+                  }
+                />
+              </Box>
+
+              <IconButton
+                size="small"
+                color="error"
+                onClick={() => removeProductLine(idx)}
+              >
+                <DeleteOutlineIcon />
+              </IconButton>
+
+              {/* Suggestions */}
+              {suggestRow === idx && suggestions.length > 0 && (
+                <Paper sx={{ gridColumn: "1 / span 5", p: 1 }}>
+                  {suggestions.map((s, si) => (
+                    <Box
+                      key={si}
+                      sx={{
+                        p: 0.5,
+                        borderBottom: "1px solid #eee",
+                        cursor: "pointer",
+                        fontSize: 13,
+                      }}
+                      onClick={() => selectSuggestionForRow(idx, s)}
+                    >
+                      {s.productCode} — {s.brand} — {s.category}
+                    </Box>
+                  ))}
+                </Paper>
+              )}
+            </Box>
+          ))}
+        </Box>
+
+        {/* ACTION BUTTONS */}
+        <Box sx={{ display: "flex", gap: 2, mt: 3 }}>
+          <Button
+            variant="contained"
+            color="success"
+            onClick={validateAndSave}
+          >
+            SUBMIT
+          </Button>
+
+          <Button variant="outlined" color="error" onClick={clearParentForm}>
+            CLEAR
+          </Button>
+
+          <Button
+            variant="contained"
+            color="primary"
+            onClick={handleDownloadCSV}
+          >
+            DOWNLOAD CSV
+          </Button>
+        </Box>
+      </Paper>
+
+      {/* SAVED ENTRIES TABLE */}
+      <Box sx={{ maxWidth: 1200, mx: "auto", mt: 4 }}>
+        <Typography sx={{ mb: 1 }}>
+          Saved entries: {flattenedRows.length}
+        </Typography>
+
+        {flattenedRows.length > 0 && (
+          <Table size="small">
+            <TableHead>
+              <TableRow>
+                <TableCell>#</TableCell>
+                <TableCell>Timestamp</TableCell>
+                <TableCell>PO</TableCell>
+                <TableCell>productCode</TableCell>
+                <TableCell>Brand</TableCell>
+                <TableCell>Category</TableCell>
+                <TableCell>StockCat</TableCell>
+                <TableCell>Qty</TableCell>
+                <TableCell>Type</TableCell>
+                <TableCell>POD</TableCell>
+                <TableCell>Actions</TableCell>
+              </TableRow>
+            </TableHead>
+
+            <TableBody>
+              {flattenedRows.map((r, i) => (
+                <TableRow key={i}>
+                  <TableCell>{i + 1}</TableCell>
+                  <TableCell>{r.Timestamp}</TableCell>
+                  <TableCell>{r.PO_Number}</TableCell>
+                  <TableCell>{r.productCode}</TableCell>
+                  <TableCell>{r.brand}</TableCell>
+                  <TableCell>{r.category}</TableCell>
+                  <TableCell>{r.StockCategory}</TableCell>
+                  <TableCell>{r.Quantity}</TableCell>
+                  <TableCell>{r.StockType}</TableCell>
+
+                  <TableCell>
+                    {r.POD_FileName ? (
+                      <Button
+                        size="small"
+                        onClick={() => {
+                          if (r.POD_ServerURL) {
+                            const u = r.POD_ServerURL.startsWith("http")
+                              ? r.POD_ServerURL
+                              : `${API_BASE}${r.POD_ServerURL}`;
+                            window.open(u, "_blank");
+                          } else if (r.POD_DataURL) {
+                            openDataUrlAsBlob(r.POD_DataURL);
+                          }
+                        }}
+                      >
+                        View
+                      </Button>
+                    ) : (
+                      "-"
+                    )}
+                  </TableCell>
+
+                  <TableCell>
+                    <Button
+                      size="small"
+                      onClick={() => handleLoadParent(r.ParentSavedAtISO)}
+                    >
+                      Load
+                    </Button>
+                    <Button
+                      size="small"
+                      color="error"
+                      onClick={() =>
+                        handleDeleteParent(r.ParentSavedAtISO)
+                      }
+                    >
+                      Delete
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </Box>
+    </Box>
+  );
+}
